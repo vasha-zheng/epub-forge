@@ -517,8 +517,15 @@ class MainWindow(QMainWindow):
             self.chapter_preview.clear()
             return
         chapter = self.chapters[idx]
-        content = [block.text or block.alt for block in chapter.blocks
-                   if block.kind in ("para", "heading", "pre", "image")]
+        content = []
+        img_no = 0
+        for block in chapter.blocks:
+            if block.kind == "image":
+                img_no += 1
+                # 预览里给图片留占位，避免用户以为图片丢了
+                content.append(block.alt or f"[图片 {img_no}]")
+            elif block.kind in ("para", "heading", "pre"):
+                content.append(block.text)
         self.chapter_preview.setPlainText("\n\n".join(text for text in content if text))
 
     def _selected_index(self) -> int | None:

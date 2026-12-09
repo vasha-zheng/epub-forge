@@ -35,6 +35,11 @@ pre { font-family: Consolas, monospace; font-size: 0.85em; background: #f6f6f6;
       padding: 0.9em; white-space: pre-wrap; margin: 0.9em 0; line-height: 1.5; }
 hr { border: none; border-top: 1px solid #ccc; margin: 1.8em 4em; }
 img { max-width: 100%; height: auto; }
+/* 行内注释徽章：image 模式是"圆圈注"小图缩成一个字大小、上标对齐；
+   text 模式是〔注〕二字，比正文小一号（0.85em ≈ 小四→五号） */
+img.note-mark { width: 1em; height: 1em; vertical-align: super; margin: 0 0.15em;
+                border: none; }
+span.note-mark { font-size: 0.85em; }
 figure { margin: 1em auto; text-align: center; }
 figcaption { font-size: 0.85em; color: #666; margin-top: 0.4em; }
 table { border-collapse: collapse; margin: 0.9em auto; }
@@ -77,6 +82,15 @@ def _media_type(fname: str) -> str:
 PARA_INLINE_STYLE = "margin:0 0 0.9em 0; line-height:1.9; text-indent:2em;"
 
 _P_WRAP_RE = re.compile(r"^\s*<p[^>]*>(.*)</p>\s*$", re.S)
+# 段落内联图片的占位写法 src="img:文件名"，构建时替换成 EPUB 内的真实相对路径
+_INLINE_IMG_RE = re.compile(r'src="img:([^"]+)"')
+
+
+def _rewrite_inline_srcs(inner: str, img_map: dict[str, str]) -> str:
+    """把 <img src="img:xxx"> 的占位换成 ../images/xxx（路径规则只在这里定义）。"""
+    def repl(m):
+        return 'src="{}"'.format(escape_html(img_map.get(m.group(1), m.group(1))))
+    return _INLINE_IMG_RE.sub(repl, inner)
 
 
 def _para_inner(b: Block) -> str | None:
@@ -139,6 +153,7 @@ def _blocks_html(blocks: list[Block], img_map: dict[str, str]) -> list[str]:
             if inner is None:
                 body.append(b.html)  # table/pre 等非 <p> 结构保持原样
             else:
+                inner = _rewrite_inline_srcs(inner, img_map)
                 body.append(f'<p class="para" style="{PARA_INLINE_STYLE}">{inner}</p>')
         elif b.kind == "pre":
             body.append(b.html if b.html else "<pre>" + escape_html(b.text) + "</pre>")

@@ -45,6 +45,17 @@ def main():
     deps_dir = os.path.join(HERE, ".deps")
     if os.path.isdir(deps_dir):
         args += ["--paths", deps_dir]
+        # OCR 引擎（rapidocr_onnxruntime）的 config.yaml 与 models/*.onnx
+        # 是运行时读取的数据文件，PyInstaller 不会自动收集 .py 以外的文件。
+        # 缺了它们，扫描版 PDF / 含图片页的 PDF 在 OCR 初始化时会报
+        # FileNotFoundError: .../rapidocr_onnxruntime/config.yaml
+        rapid_dir = os.path.join(deps_dir, "rapidocr_onnxruntime")
+        cfg = os.path.join(rapid_dir, "config.yaml")
+        if os.path.isfile(cfg):
+            args += ["--add-data", f"{cfg};rapidocr_onnxruntime"]
+        models_dir = os.path.join(rapid_dir, "models")
+        if os.path.isdir(models_dir):
+            args += ["--add-data", f"{models_dir};rapidocr_onnxruntime/models"]
     if onedir:
         args.append("--onedir")
     else:

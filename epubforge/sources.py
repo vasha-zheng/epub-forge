@@ -8,13 +8,15 @@
   * 所有格式最终归一化为 Block 列表（heading / para / pre / image / hr）。
   * Markdown / HTML 共用同一个 HTML 结构遍历器（markdown 先渲染成 HTML）。
   * DOCX 通过样式名识别标题，并抽取内嵌图片。
-  * PDF 优先使用书签大纲(TOC)，否则按字号启发式识别标题。
+  * PDF 优先使用书签大纲(TOC)，否则按字号启发式识别标题；页面里的嵌入
+    图片（含透明蒙版/JPEG2000/CMYK）会按位置抽取并嵌入 EPUB。
 """
 
 from __future__ import annotations
 
 import base64
 import collections
+import hashlib
 import re
 from pathlib import Path
 
@@ -527,8 +529,6 @@ def _parse_pdf(path: Path, ocr: bool = False, progress_cb=None) -> ParsedDocumen
     except ImportError:
         import fitz  # 旧名兼容
 
-    from .ocr import PdfOcr
-
     pdf = fitz.open(str(path))
     try:
         meta = pdf.metadata or {}
@@ -538,38 +538,86 @@ def _parse_pdf(path: Path, ocr: bool = False, progress_cb=None) -> ParsedDocumen
         warnings: list[str] = []
         blocks: list[Block] = []
 
-        ocr_engine = PdfOcr() if ocr else None
+        # OCR 引擎惰性创建：ocr.py 顶层 import numpy，缺依赖时连"不启用 OCR"
+        # 的普通 PDF 都会被拖垮，所以只在真正需要时才导入并捕获异常。
+        ocr_engine = None
+        if ocr:
+            try:
+                from .ocr import PdfOcr
+                ocr_engine = PdfOcr()
+            except Exception as exc:
+                warnings.append(f"OCR 不可用，将仅提取 PDF 文字层：{exc}")
         ocr_pages: list[int] = []
         total_text_chars = 0
 
-        # 每页内容: list[(kind, text)]，kind ∈ {'heading','para'}；以及行级字号信息
-        pages_content: list[list[tuple[str, str]]] = []
+        # 每页内容: list[(kind, payload, html)]，kind ∈ {'heading','para','image'}；
+        # html 仅段落用（行内注释徽章需要内联 <img>）；以及行级字号信息
+        pages_content: list[list[tuple[str, str, str]]] = []
         pages_sizes: list[list[tuple[str, float]]] = []
         page_count = pdf.page_count
+        # 图片登记表：内容相同的图（同一 logo/装饰图在多页重复出现）只存一份
+        images: dict[str, bytes] = {}
+        img_digest: dict[str, str] = {}
+        page_img_count = 0
+        page_img_cap_warned = False
+        mark_pages: list[tuple[int, int]] = []   # (页码, 该页行内注释徽章数)
         for pno in range(page_count):
             page = pdf[pno]
-            text_blocks = [b[4].strip() for b in page.get_text("blocks") if b[6] == 0]
-            text_blocks = [b for b in text_blocks if b]
-            total_text_chars += sum(len(b) for b in text_blocks)
+            text_blocks = [((b[0], b[1], b[2], b[3]), b[4].strip())
+                           for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+            total_text_chars += sum(len(t) for _, t in text_blocks)
 
-            # 无文字层且启用 OCR → 识别该页（含单行标题分类）
-            if not text_blocks and ocr_engine is not None:
-                if progress_cb:
-                    progress_cb(min(60.0, 5 + (pno + 1) * 55 / max(page_count, 1)),
-                                f"OCR 识别第 {pno + 1}/{page_count} 页…")
-                try:
-                    items = ocr_engine.page_blocks(page)
-                    if items:
-                        pages_content.append(items)
-                        ocr_pages.append(pno + 1)
-                    else:
-                        pages_content.append([])
-                except RuntimeError as exc:
-                    warnings.append(str(exc))
-                    ocr_engine = None  # 引擎不可用则放弃后续 OCR
-                    pages_content.append([])
+            if text_blocks:
+                # 有文字层：正文保持原有块顺序，嵌入图片按纵坐标插到对应位置；
+                # 行内注释徽章（小图 + 内部链接）转成文本标记插回原句
+                items, n_marks = _page_items_with_images(
+                    page, text_blocks, images, img_digest)
+                if n_marks:
+                    mark_pages.append((pno + 1, n_marks))
+                pages_content.append(items)
             else:
-                pages_content.append([("para", tb) for tb in text_blocks])
+                # 无文字层：可能是扫描正文页，也可能是封面 / 整页插图
+                ocr_items: list[tuple[str, str]] = []
+                if ocr_engine is not None:
+                    if progress_cb:
+                        progress_cb(min(60.0, 5 + (pno + 1) * 55 / max(page_count, 1)),
+                                    f"OCR 识别第 {pno + 1}/{page_count} 页…")
+                    try:
+                        ocr_items = ocr_engine.page_blocks(page)
+                        if ocr_items:
+                            ocr_pages.append(pno + 1)
+                    except Exception as exc:
+                        # OCR 引擎初始化/识别失败（缺 config.yaml、缺模型、onnxruntime
+                        # DLL 加载失败等）只影响该页，不能让整本 PDF 转换失败 ——
+                        # 有文字层的 PDF 往往只有封面/插页等少数页无文字。
+                        warnings.append(
+                            f"第 {pno + 1} 页 OCR 识别失败，已跳过该页"
+                            f"（后续页不再尝试 OCR）：{exc}")
+                        ocr_engine = None  # 引擎不可用则放弃后续 OCR
+                        ocr_items = []
+                ocr_paras = [t for k, t in ocr_items if k == "para"]
+                ocr_chars = sum(len(t) for t in ocr_paras)
+                avg_line = ocr_chars / max(len(ocr_paras), 1)
+                if (ocr_chars >= _SCANNED_PAGE_TEXT_MIN
+                        and avg_line >= _SCANNED_PAGE_AVG_LINE):
+                    # 整页都是正文的扫描页：用 OCR 文本，不再叠一张整页图
+                    # （否则同一段内容既有文字又有扫描图，体积翻倍、阅读重复）
+                    pages_content.append([(k, t, "") for k, t in ocr_items])
+                else:
+                    # 封面 / 整页插图 / 图表页：图片本身就是内容，必须保留
+                    fname = None
+                    if page_img_count < _MAX_PAGE_IMAGES:
+                        fname = _page_full_image(page, images, img_digest)
+                        if fname:
+                            page_img_count += 1
+                    elif not page_img_cap_warned:
+                        page_img_cap_warned = True
+                        warnings.append(
+                            f"无文字层的页面超过 {_MAX_PAGE_IMAGES} 页，其余页面不再嵌入"
+                            "整页图片（如需文字请启用 OCR）。")
+                    pages_content.append(
+                        ([("image", fname, "")] if fname else [])
+                        + [(k, t, "") for k, t in ocr_items])
 
             lines = []
             for b in page.get_text("dict").get("blocks", []):
@@ -583,11 +631,13 @@ def _parse_pdf(path: Path, ocr: bool = False, progress_cb=None) -> ParsedDocumen
             pages_sizes.append(lines)
 
         def emit_page(pno: int):
-            for kind, text in pages_content[pno]:
+            for kind, payload, html in pages_content[pno]:
                 if kind == "heading":
-                    blocks.append(Block(kind="heading", text=text, level=1))
+                    blocks.append(Block(kind="heading", text=payload, level=1))
+                elif kind == "image":
+                    blocks.append(Block(kind="image", src=payload))
                 else:
-                    blocks.append(Block(kind="para", text=text))
+                    blocks.append(Block(kind="para", text=payload, html=html))
 
         if toc:
             # 大纲驱动: 标题插到对应页开头
@@ -618,19 +668,40 @@ def _parse_pdf(path: Path, ocr: bool = False, progress_cb=None) -> ParsedDocumen
         # 扫描版提示（无文字层）
         if ocr_pages:
             warnings.append(f"扫描版 PDF：{len(ocr_pages)}/{page_count} 页无文字层，已通过 OCR 识别。")
-        elif total_text_chars == 0:
+        if mark_pages:
+            total_marks = sum(n for _, n in mark_pages)
+            pages_txt = "、".join(str(p) for p, _ in mark_pages[:24])
+            more = " 等" if len(mark_pages) > 24 else ""
+            how = ("保留原徽章图形、缩为 1em 上标内联在句子里"
+                   if _INLINE_MARK_MODE == "image"
+                   else f"已就地转为行内文本标记〔{_INLINE_MARK_LABEL}〕")
+            warnings.append(
+                f"检测到 {total_marks} 处「图片形式的注释徽章」（第 {pages_txt}{more} 页），"
+                f"{how}；源 PDF 只保留了徽章、未包含注释正文，"
+                "如需补全请对照其他版本。")
+        if total_text_chars == 0:
             if ocr_engine is None and ocr:
-                warnings.append("OCR 引擎不可用，未识别扫描页。请安装 rapidocr_onnxruntime 后重试。")
+                warnings.append(
+                    "OCR 未生效，未识别扫描页（具体原因见上面的 OCR 警告）。"
+                    "若提示缺 config.yaml / models，说明打包时漏收集 "
+                    "rapidocr_onnxruntime 的数据文件。")
             else:
                 warnings.append(
-                    "该 PDF 无文字层（扫描版），未提取到正文。"
-                    "请在 GUI 勾选「扫描版自动 OCR」或 CLI 加 --ocr 进行识别。")
+                    "该 PDF 无文字层（扫描版），未提取到正文文字（已将整页按图片嵌入）。"
+                    "如需可检索的文字，请在 GUI 勾选「扫描版自动 OCR」或 CLI 加 --ocr。")
 
         # 超长段落自动在句末分行（PDF 文本块偶尔会合并成大段）
         blocks = _split_long_paras(blocks)
 
         doc = ParsedDocument(source_path=str(path), fmt="pdf", title=title,
                              blocks=blocks, warnings=warnings)
+        # 图片必须挂到 ParsedDocument 上，否则 builder 拿不到字节，
+        # <img src="img-001.jpg"> 会指向包内不存在的文件（阅读器显示破图）。
+        doc.images = images
+        if images:
+            placed = sum(1 for b in blocks if b.kind == "image")
+            warnings.append(
+                f"已提取 {len(images)} 张图片（正文中共 {placed} 处），已嵌入 EPUB。")
         # 内容完整性自检：blocks 模式提取的文字 vs text 模式
         src_chars = sum(len(pdf[p].get_text("text")) for p in range(page_count))
         if src_chars > 200:
@@ -638,6 +709,338 @@ def _parse_pdf(path: Path, ocr: bool = False, progress_cb=None) -> ParsedDocumen
         return doc
     finally:
         pdf.close()
+
+
+# 无文字层页面：OCR 结果满足"字数够多 + 每行是成句正文"才判为扫描正文页
+# （不再叠整页扫描图）。图表/统计图页 OCR 出来的是「按专」「除就」这类
+# 2~3 字碎片，avg_line 很小，必须保留原图，否则整张图就丢了。
+_SCANNED_PAGE_TEXT_MIN = 200
+_SCANNED_PAGE_AVG_LINE = 8.0
+# 无文字层页面整页渲染的数量上限（防止纯扫描版 PDF 把 EPUB 撑到几百 MB）
+_MAX_PAGE_IMAGES = 40
+# 边长小于该值的图多为排版占位符 / 分隔线，跳过
+_MIN_IMG_PX = 8
+# 行内注释徽章：渲染尺寸不超过该值（约一个上标字符），且带 PDF 内部跳转链接
+_INLINE_MARK_MAX_PT = 16.0
+# 徽章的呈现方式:
+#   "image" —— 保留原徽章图，缩成 1em 内联在句子里（视觉最接近原书）
+#   "text"  —— 换成纯文本标记〔注〕（可搜索、随阅读器字号缩放）
+_INLINE_MARK_MODE = "text"
+# text 模式下的标记文字；image 模式用作 alt / 预览占位
+_INLINE_MARK_LABEL = "注"
+# EPUB 核心媒体类型可直接嵌入的图片格式（其余需转码）
+_EPUB_IMG_EXT = {"jpeg", "jpg", "png", "gif"}
+
+
+def _register_pdf_image(data: bytes, ext: str, images: dict[str, bytes],
+                        digest: dict[str, str]) -> str | None:
+    """登记一张图片，返回 EPUB 内的文件名。
+
+    按内容 SHA1 去重：同一 logo/装饰图在几十页重复出现时只存一份，
+    但每一处引用都会保留（阅读时每页都能看到）。
+    """
+    if not data:
+        return None
+    key = hashlib.sha1(data).hexdigest()
+    fname = digest.get(key)
+    if fname:
+        return fname
+    ext = (ext or "png").lower().lstrip(".")
+    if ext == "jpeg":
+        ext = "jpg"
+    elif ext not in ("jpg", "png", "gif"):
+        ext = "png"
+    fname = f"img-{len(images) + 1:03d}.{ext}"
+    images[fname] = data
+    digest[key] = fname
+    return fname
+
+
+def _pdf_image_bytes(blk: dict) -> tuple[bytes, str] | None:
+    """从 get_text("dict") 的 image 块取出可嵌入 EPUB 的图片字节。
+
+    PyMuPDF 的 image 块自带 image 字节与 ext，JPEG/PNG 可原样写入（无损、最快）。
+    但以下情况必须转码，否则阅读器显示不出或颜色错乱：
+      * 带透明蒙版（mask）——原图字节不含 alpha，直接嵌入会丢掉透明区域；
+      * JPEG2000 / TIFF / JBIG2 等非 EPUB 核心媒体类型；
+      * CMYK 色彩空间（部分阅读器会把颜色渲染反）。
+    """
+    data = blk.get("image") or b""
+    ext = (blk.get("ext") or "").lower()
+    mask = blk.get("mask")
+    if data and not mask and ext in _EPUB_IMG_EXT:
+        return data, ext
+    try:
+        try:
+            import pymupdf as fitz
+        except ImportError:  # pragma: no cover - 旧包名
+            import fitz
+        pix = fitz.Pixmap(data) if data else None
+        if pix is None:
+            return None
+        if pix.colorspace is not None and pix.n - pix.alpha > 3:
+            # CMYK → RGB（保留 alpha，若有）
+            pix = fitz.Pixmap(fitz.csRGB, pix, keep_alpha=bool(pix.alpha))
+        if mask:
+            pix = fitz.Pixmap(pix, fitz.Pixmap(mask))
+        if pix.alpha:
+            return pix.tobytes("png"), "png"      # 有透明通道 → PNG
+        return pix.tobytes("jpeg", jpg_quality=88), "jpeg"
+    except Exception:
+        # 转码失败时退回原始字节（至少不丢图），格式交给 builder 兜底
+        return (data, ext) if data else None
+
+
+def _page_items_with_images(page, text_blocks: list[tuple[tuple, str]],
+                            images: dict[str, bytes],
+                            digest: dict[str, str]) -> tuple[list[tuple[str, str]], int]:
+    """把一页的文字块与图片块按纵向位置合成有序 items。
+
+    文字块保持 PyMuPDF 给出的原有顺序（多栏排版也不会被打乱）；普通插图按其
+    上边界 y0 插到"第一个 y0 不小于它的文字块"之前，从而落回原来的位置。
+
+    行内注释徽章（渲染尺寸很小、且带 PDF 内部跳转链接的小图，如圆圈「注」）
+    不进插图流：它们被插回原句的字符位置 —— image 模式下是缩成 1em 的内联
+    <img>，text 模式下是文本标记〔注〕。否则会被当成一张独立大图塞在段落之间，
+    既破坏阅读节奏又丢掉了"这是注释"的语义。
+
+    返回 (items, 本页行内注释徽章数)；items 元素为 (kind, text, html)。
+    """
+    raw_blocks = page.get_text("rawdict").get("blocks", [])
+    link_rects = [tuple(ln["from"]) for ln in page.get_links() if ln.get("from") is not None]
+
+    figs: list[tuple[float, float, str]] = []
+    marks: list[tuple] = []
+    for blk in raw_blocks:
+        if blk.get("type") != 1:          # 只处理图片块（type 0 是文字块）
+            continue
+        bbox = tuple(blk.get("bbox") or (0.0, 0.0, 0.0, 0.0))
+        w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        if w <= 0 or h <= 0:
+            continue
+        # 行内注释徽章：渲染出来只有一个上标字符大小，且是可点击的内部引用
+        if max(w, h) <= _INLINE_MARK_MAX_PT and _rect_intersects(bbox, link_rects):
+            fname = ""
+            if _INLINE_MARK_MODE == "image":
+                got = _pdf_image_bytes(blk)
+                if got:
+                    fname = _register_pdf_image(got[0], got[1], images, digest) or ""
+            marks.append((bbox, fname))
+            continue
+        if (blk.get("width") or 0) < _MIN_IMG_PX or (blk.get("height") or 0) < _MIN_IMG_PX:
+            continue
+        got = _pdf_image_bytes(blk)
+        if not got:
+            continue
+        fname = _register_pdf_image(got[0], got[1], images, digest)
+        if not fname:
+            continue
+        figs.append((float(bbox[1]), float(bbox[0]), fname))
+    figs.sort(key=lambda t: (round(t[0], 1), t[1]))
+    mark_total = len(marks)
+
+    lines = _raw_lines(raw_blocks)
+    # 先把每个徽章定位成"插进第几段、第几个字符"
+    inserts: dict[int, list[tuple[int, str]]] = {}
+    for mb, mb_fname in marks:
+        cx = (mb[0] + mb[2]) / 2.0
+        cy = (mb[1] + mb[3]) / 2.0
+        target = None
+        for bi, (bbox, text) in enumerate(text_blocks):
+            # 纵向必须落在该段内；横向放宽到一个半行高——徽章常常排在行末的
+            # 空白里，会略微超出文字块右边界
+            pad = max(12.0, (bbox[3] - bbox[1]) * 1.5)
+            if not (bbox[0] - pad <= cx <= bbox[2] + pad
+                    and bbox[1] - 2 <= cy <= bbox[3] + 2):
+                continue
+            off, leading = _locate_mark(bbox, text, lines, mb)
+            if leading and bi > 0:
+                # 徽章落在段首缩进里（在第一个字左边）——排版上属于上一句句末
+                prev_text = text_blocks[bi - 1][1]
+                inserts.setdefault(bi - 1, []).append((len(prev_text), mb_fname))
+            else:
+                inserts.setdefault(bi, []).append(
+                    (len(text) if off is None else off, mb_fname))
+            target = bi
+            break
+        if target is None and text_blocks:      # 落在页面空白处 → 挂到本页末段
+            inserts.setdefault(len(text_blocks) - 1, []).append(
+                (len(text_blocks[-1][1]), mb_fname))
+
+    items: list[tuple[str, str, str]] = []
+    i = 0
+    for bi, (bbox, text) in enumerate(text_blocks):
+        hits = sorted(inserts.get(bi, ()), key=lambda t: t[0])
+        html = ""
+        for off, _fname in reversed(hits):     # 文本里留占位（预览/搜索用）
+            text = text[:off] + f"〔{_INLINE_MARK_LABEL}〕" + text[off:]
+        if hits:
+            html = _para_html_with_marks(text, hits)
+        while i < len(figs) and figs[i][0] <= float(bbox[1]):
+            items.append(("image", figs[i][2], ""))
+            i += 1
+        items.append(("para", text, html))
+    while i < len(figs):                  # 落在最后一段文字之后的图
+        items.append(("image", figs[i][2], ""))
+        i += 1
+    return items, mark_total
+
+
+def _para_html_with_marks(text: str, hits: list[tuple[int, str]]) -> str:
+    """把段落里的〔注〕占位换成行内注释标记，返回 <p>…</p> 片段。
+
+    image 模式输出 <img class="note-mark">（原徽章图，缩到 1em）；
+    text  模式输出 <span class="note-mark">〔注〕</span>（比正文小一号的字）。
+    两种模式共用同一个 class，样式统一在 builder.py 的 CSS 里定义。
+
+    hits 是 (字符偏移, 图片文件名) 列表（按偏移升序），数量必须与占位一致；
+    对不上时返回空串，调用方保留纯文本标记，避免生成错位的 HTML。
+    """
+    marker = f"〔{_INLINE_MARK_LABEL}〕"
+    parts = text.split(marker)
+    if len(parts) - 1 != len(hits) or len(parts) < 2:
+        return ""
+    out = [escape_html(parts[0])]
+    for idx, seg in enumerate(parts[1:]):
+        fname = hits[idx][1]
+        if _INLINE_MARK_MODE == "image" and fname:
+            out.append(
+                f'<img class="note-mark" src="img:{fname}" '
+                f'alt="{_INLINE_MARK_LABEL}"/>')
+        else:
+            # 取不到徽章字节时也走这里：退化成小一号的文字标记，不留空
+            out.append(f'<span class="note-mark">{escape_html(marker)}</span>')
+        out.append(escape_html(seg))
+    return "<p>" + "".join(out) + "</p>"
+
+
+def _rect_intersects(bbox, rects: list[tuple]) -> bool:
+    """bbox 是否与任一矩形相交（用于判断小图是否被一个链接覆盖）。"""
+    x0, y0, x1, y1 = bbox
+    for r in rects:
+        if x0 < r[2] and r[0] < x1 and y0 < r[3] and r[1] < y1:
+            return True
+    return False
+
+
+def _raw_lines(raw_blocks) -> list[tuple[tuple, str, list[tuple[float, str]]]]:
+    """rawdict 文字块 → [(行 bbox, 行文本, [(字符 x0, 字符), ...]), ...]。"""
+    out: list[tuple[tuple, str, list[tuple[float, str]]]] = []
+    for blk in raw_blocks:
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            chars: list[tuple[float, str]] = []
+            for sp in ln.get("spans", []):
+                for ch in sp.get("chars", []):
+                    chars.append((float(ch["bbox"][0]), ch["c"]))
+            out.append((tuple(ln.get("bbox") or (0, 0, 0, 0)),
+                        "".join(c for _, c in chars), chars))
+    return out
+
+
+def _norm_ws(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+def _block_offset(block_text: str, joined: str, off: int) -> int | None:
+    """把 joined 文本里的偏移换算到 block_text（两者空白切分不同：徽章把一行
+    切成两行，块文本却把它们并成一行）。按"第几个非空白字符"对齐。"""
+    if _norm_ws(joined) != _norm_ws(block_text):
+        return None
+    k = len(_norm_ws(joined[:off]))
+    if k == 0:
+        for idx, ch in enumerate(block_text):
+            if not ch.isspace():
+                return idx
+        return 0
+    seen = 0
+    for idx, ch in enumerate(block_text):
+        if not ch.isspace():
+            seen += 1
+            if seen == k:
+                return idx + 1
+    return len(block_text)
+
+
+def _locate_mark(block_bbox, block_text: str, lines,
+                 mark_bbox) -> tuple[int | None, bool]:
+    """定位徽章在段落里的位置 → (字符偏移, 是否落在段首缩进里)。
+
+    返回的 leading=True 表示徽章在第一个字的左边（排版上属于上一句句末，
+    常见于「上一句正好排到行尾、注号悬挂在下一行行首缩进里」）。
+    """
+    x0, y0, x1, y1 = block_bbox
+    inside = [ln for ln in lines
+              if ln[0][0] >= x0 - 2 and ln[0][1] >= y0 - 2
+              and ln[0][2] <= x1 + 2 and ln[0][3] <= y1 + 2]
+    if not inside:
+        return None, False
+    joined = "\n".join(t for _, t, _ in inside)
+    if _norm_ws(joined) != _norm_ws(block_text):
+        return None, False
+    cx = (mark_bbox[0] + mark_bbox[2]) / 2.0
+    cy = (mark_bbox[1] + mark_bbox[3]) / 2.0
+    offset = 0
+    for li, (bbox, text, chars) in enumerate(inside):
+        if bbox[1] - 2 <= cy <= bbox[3] + 2:
+            if li == 0 and chars and cx < chars[0][0] - 2:
+                return 0, True
+            for idx, (ch_x, _c) in enumerate(chars):
+                if ch_x >= cx:            # 徽章落在该字符之前 → 插在这里
+                    return _block_offset(block_text, joined, offset + idx), False
+            return _block_offset(block_text, joined, offset + len(text)), False
+        offset += len(text) + 1           # +1 = 行间的 "\n"
+    return None, False
+
+
+def _page_full_image(page, images: dict[str, bytes],
+                     digest: dict[str, str]) -> str | None:
+    """取"无文字层页面"的整页图：封面、整页插图、图表页。
+
+    优先取页内面积最大的嵌入图**原始字节**（保真、且比重新渲染更小）；
+    没有覆盖页面的嵌入图时（矢量绘制的封面等）才整页渲染。
+    """
+    try:
+        page_area = abs(page.rect.width * page.rect.height) or 1.0
+    except Exception:
+        page_area = 1.0
+    best: dict | None = None
+    best_area = 0.0
+    for blk in page.get_text("dict").get("blocks", []):
+        if blk.get("type") != 1:
+            continue
+        x0, y0, x1, y1 = blk.get("bbox") or (0, 0, 0, 0)
+        area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        if area > best_area:
+            best, best_area = blk, area
+    # 该页没有文字层，页内最大的图基本就是这页的"内容本身"（封面、图表、
+    # 插图）；即便它只占页面的两三成（图表上方留白），也优先用原图字节。
+    if best is not None and best_area / page_area >= 0.2:
+        got = _pdf_image_bytes(best)
+        if got:
+            fname = _register_pdf_image(got[0], got[1], images, digest)
+            if fname:
+                return fname
+    return _render_page_image(page, images, digest)
+
+
+def _render_page_image(page, images: dict[str, bytes],
+                       digest: dict[str, str]) -> str | None:
+    """把整页渲染成图片（矢量封面 / 无嵌入图的页面兜底）。"""
+    try:
+        try:
+            import pymupdf as fitz
+        except ImportError:  # pragma: no cover - 旧包名
+            import fitz
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+        try:
+            data = pix.tobytes("jpeg", jpg_quality=85)   # 扫描/照片页用 JPEG，避免体积失控
+            return _register_pdf_image(data, "jpeg", images, digest)
+        except Exception:
+            return _register_pdf_image(pix.tobytes("png"), "png", images, digest)
+    except Exception:
+        return None
 
 
 _TOC_PAGENUM_RE = re.compile(r"^\s*\d{1,4}\s*$")

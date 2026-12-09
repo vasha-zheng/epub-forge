@@ -52,15 +52,31 @@ class PdfOcr:
         self.unavailable: str | None = None
 
     def ensure_engine(self):
-        if self._engine is None:
-            try:
-                from rapidocr_onnxruntime import RapidOCR
-            except ImportError as exc:
-                self.unavailable = (
-                    "未安装 OCR 依赖（rapidocr_onnxruntime / onnxruntime）。"
-                    "请运行: python tools/fetch_deps.py，或 pip install rapidocr_onnxruntime")
-                raise RuntimeError(self.unavailable) from exc
+        if self._engine is not None:
+            return self._engine
+        if self.unavailable:            # 已确认不可用：不重复尝试（每页都试会反复报错）
+            raise RuntimeError(self.unavailable)
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError as exc:
+            self.unavailable = (
+                "未安装 OCR 依赖（rapidocr_onnxruntime / onnxruntime）。"
+                "请运行: python tools/fetch_deps.py，或 pip install rapidocr_onnxruntime")
+            raise RuntimeError(self.unavailable) from exc
+        try:
             self._engine = RapidOCR()
+        except Exception as exc:
+            # 典型场景: 打包版 exe 里 rapidocr_onnxruntime 的 config.yaml /
+            # models/*.onnx 没被 PyInstaller 收集（FileNotFoundError），或
+            # onnxruntime 的 DLL 加载失败。这里统一转成 RuntimeError 并给出
+            # 可操作的提示，交由调用方降级（跳过 OCR 而不是整本转换失败）。
+            self.unavailable = (
+                f"OCR 引擎初始化失败（{type(exc).__name__}: {exc}）。"
+                "若为打包版，通常是 rapidocr_onnxruntime 的 config.yaml / models "
+                "数据文件未被 PyInstaller 收集（检查 EpubForge.spec 的 datas 是否"
+                "包含 collect_data_files('rapidocr_onnxruntime')）；"
+                "源码运行请重装依赖: python tools/fetch_deps.py")
+            raise RuntimeError(self.unavailable) from exc
         return self._engine
 
     def page_blocks(self, page) -> list[tuple[str, str]]:
