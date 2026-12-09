@@ -136,14 +136,30 @@ epub-forge/
 └── samples/                # 测试样例
 ```
 
-## 打包成独立 exe
+## 打包成独立程序
 
 ```powershell
-python build_exe.py
-# 产物在 dist/EpubForge.exe
+python build_exe.py              # onedir（默认，推荐）
+python build_exe.py --onefile    # 单文件（体积大、每次启动要解包，慢）
+# onedir 产物：dist/EpubForge/EpubForge.exe（分发时复制整个目录）
 ```
 
 （需要先安装 PyInstaller；建议在干净环境执行 `pip install pyinstaller`。）
+
+默认走 onedir 而不是单文件：单文件每次启动都要把整包解压到 `%TEMP%\_MEIxxxxxx`，
+退出再删，包越大越慢，还会被杀软逐个文件扫描。onedir 直接从磁盘加载 DLL，
+无解包开销，冷启动约 1.5~2 秒（首次运行含杀软扫描约 6 秒）。
+
+`build_exe.py` 里有一份 67 项的 `EXCLUDES` 清单，每项都注明了排除理由。核心是切断
+PyInstaller 静态分析造成的误收集链：
+
+```
+rapidocr -> onnxruntime -> onnxruntime.transformers.machine_info（函数体内 import torch）
+         -> torch 3.6GB（含全部 CUDA DLL）-> transformers -> diffusers
+```
+
+不加排除时产物 2.68 GB（其中 3.5 GB 解压后是 PyTorch）；加上后 362 MB，功能不变。
+
 
 ## 已知限制
 
