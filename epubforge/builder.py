@@ -156,7 +156,10 @@ def _blocks_html(blocks: list[Block], img_map: dict[str, str]) -> list[str]:
                 inner = _rewrite_inline_srcs(inner, img_map)
                 body.append(f'<p class="para" style="{PARA_INLINE_STYLE}">{inner}</p>')
         elif b.kind == "pre":
-            body.append(b.html if b.html else "<pre>" + escape_html(b.text) + "</pre>")
+            if b.html.startswith("<table"):
+                body.append(_rewrite_inline_srcs(b.html, img_map))
+            else:
+                body.append(b.html if b.html else "<pre>" + escape_html(b.text) + "</pre>")
         elif b.kind == "hr":
             body.append("<hr/>")
         elif b.kind == "image":

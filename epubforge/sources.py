@@ -294,34 +294,28 @@ def _parse_md(path: Path, text: str) -> ParsedDocument:
         html_str = md_lib.markdown(text, extensions=["extra", "sane_lists", "nl2br"])
     except Exception:  # markdown 库不可用时退化为纯文本
         html_str = "<p>" + escape_html(clean_text(text)).replace("\n", "<br/>") + "</p>"
-    blocks, title = _walk_html(html_str, base_dir=path.parent)
-    doc = ParsedDocument(source_path=str(path), fmt="md",
-                         title=title or infer_title_from_filename(path), blocks=blocks)
-    _extract_images(doc.blocks, path.parent, doc)
-    return doc
+    return _parse_html(path, html_str, fmt="md")
 
 
-def _parse_html(path: Path, text: str) -> ParsedDocument:
-    blocks, title = _walk_html(text, base_dir=path.parent)
-    doc = ParsedDocument(source_path=str(path), fmt="html",
-                         title=title or infer_title_from_filename(path), blocks=blocks)
-    _extract_images(doc.blocks, path.parent, doc)
-    return doc
-
-
-def _walk_html(html_str: str, base_dir: Path) -> tuple[list[Block], str]:
-    """遍历 HTML 结构 → blocks。返回 (blocks, 推断标题)。
-
-    关键点: 裸文本（未用 <p>/<div> 包裹、直接写在 <body> 下或混在容器里的
-    文字）也会被收集成段落，避免内容丢失（如文末的「全书完」）。
-    """
+def _parse_html(path: Path, text: str, fmt: str = "html") -> ParsedDocument:
+    """遍历 HTML 结构，连同容器中的裸文本、表格及本地图片一起收集。"""
     from bs4 import BeautifulSoup
 
-    soup = BeautifulSoup(html_str, "html.parser")
+    soup = BeautifulSoup(text, "html.parser")
+    doc = ParsedDocument(source_path=str(path), fmt=fmt)
     title = ""
     if soup.title and soup.title.string:
         title = soup.title.string.strip()
-    blocks: list[Block] = []
+    blocks = doc.blocks
+
+    def register_image(img) -> str | None:
+        src = img.get("src") or img.get("data-src") or ""
+        return _register_html_image(src, path.parent, doc)
+
+    def append_image(img) -> None:
+        fname = register_image(img)
+        if fname:
+            blocks.append(Block(kind="image", src=fname, alt=img.get("alt", "") or ""))
 
     def walk(el) -> None:
         nonlocal title
@@ -355,24 +349,31 @@ def _walk_html(html_str: str, base_dir: Path) -> tuple[list[Block], str]:
             elif name == "hr":
                 blocks.append(Block(kind="hr"))
             elif name == "img":
-                src = child.get("src") or child.get("data-src") or ""
-                blocks.append(Block(kind="image", src=src, alt=child.get("alt", "") or ""))
+                append_image(child)
+            elif name == "table":
+                # 保留表格外层和单元格内的图片，避免插图被提前到整张表之前。
+                for img in child.find_all("img"):
+                    fname = register_image(img)
+                    if fname:
+                        img["src"] = f"img:{fname}"
+                        img.attrs.pop("data-src", None)
+                        img.attrs.pop("srcset", None)
+                    else:
+                        img.replace_with(img.get("alt") or "")
+                blocks.append(Block(kind="pre", text=child.get_text(" ", strip=True),
+                                    html=str(child)))
             elif name in _LEAF_TAGS:
                 # 段落内嵌图片 → 提升为独立 image 块
                 imgs = child.find_all("img") if hasattr(child, "find_all") else []
                 for img in imgs:
                     img.extract()
-                    blocks.append(Block(kind="image", src=img.get("src") or img.get("data-src") or "",
-                                        alt=img.get("alt", "") or ""))
+                    append_image(img)
                 text = child.get_text(" ", strip=True)
                 if not text and name != "pre" and not imgs:
                     continue
                 if name == "pre":
                     blocks.append(Block(kind="pre", text=child.get_text(),
                                         html=f"<pre>{child.decode_contents()}</pre>"))
-                elif name == "table":
-                    blocks.append(Block(kind="pre", text=text,
-                                        html=f"<div>{child.decode_contents()}</div>"))
                 elif name == "li":
                     blocks.append(Block(kind="para", text=text,
                                         html=f"<p>• {child.decode_contents()}</p>"))
@@ -400,45 +401,34 @@ def _walk_html(html_str: str, base_dir: Path) -> tuple[list[Block], str]:
         flush_text()
 
     walk(soup.body or soup)
-    return blocks, title
+    doc.title = title or infer_title_from_filename(path)
+    return doc
 
 
-def _extract_images(blocks: list[Block], base_dir: Path, doc: ParsedDocument):
-    """把 image 块的 src 解析成字节，登记到 doc.images；失败则移除该块并告警。
-
-    兼容: 本地相对/绝对路径、data: URI。网络图片跳过并告警。
-    """
-    images: dict[str, bytes] = doc.images
-    kept: list[Block] = []
-    for b in blocks:
-        if b.kind != "image":
-            kept.append(b)
-            continue
-        src = b.src
-        try:
-            if src.startswith("data:"):
-                meta, _, b64 = src.partition(",")
-                mime = meta.split(";")[0].split(":")[1]
-                data = base64.b64decode(b64)
-                ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
-                       "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "png")
-            elif src.startswith(("http://", "https://")):
-                doc.warnings.append(f"跳过网络图片: {src[:60]}（请先下载到本地）")
-                continue
-            else:
-                p = Path(src)
-                if not p.is_absolute():
-                    p = base_dir / p
-                data = p.read_bytes()
-                ext = p.suffix.lstrip(".").lower() or "png"
-            fname = f"img-{len(images) + 1:03d}.{ext}"
-            images[fname] = data
-            b.src = fname
-            kept.append(b)
-        except Exception as exc:
-            doc.warnings.append(f"图片读取失败 {src[:60]}: {exc}")
-            continue
-    blocks[:] = kept
+def _register_html_image(src: str, base_dir: Path, doc: ParsedDocument) -> str | None:
+    """独立插图与表内图片共用同一套读取和命名规则，跳过网络图片。"""
+    try:
+        if src.startswith("data:"):
+            meta, _, b64 = src.partition(",")
+            mime = meta.split(";")[0].split(":")[1]
+            data = base64.b64decode(b64)
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif",
+                   "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "png")
+        elif src.startswith(("http://", "https://")):
+            doc.warnings.append(f"跳过网络图片: {src[:60]}（请先下载到本地）")
+            return None
+        else:
+            p = Path(src)
+            if not p.is_absolute():
+                p = base_dir / p
+            data = p.read_bytes()
+            ext = p.suffix.lstrip(".").lower() or "png"
+        fname = f"img-{len(doc.images) + 1:03d}.{ext}"
+        doc.images[fname] = data
+        return fname
+    except Exception as exc:
+        doc.warnings.append(f"图片读取失败 {src[:60]}: {exc}")
+        return None
 
 
 # --------------------------------------------------------------------------
